@@ -1,6 +1,46 @@
 import React, { createContext, useContext, useEffect, useState, useMemo } from 'react';
 import { Employee, AttendanceLog, DailyStats } from '../types';
 import { INITIAL_EMPLOYEES } from '../data';
+import { db, auth } from '../firebase';
+import { signInAnonymously, onAuthStateChanged } from 'firebase/auth';
+import { collection, doc, setDoc, deleteDoc, onSnapshot } from 'firebase/firestore';
+
+enum OperationType {
+  CREATE = 'create',
+  UPDATE = 'update',
+  DELETE = 'delete',
+  LIST = 'list',
+  GET = 'get',
+  WRITE = 'write',
+}
+
+interface FirestoreErrorInfo {
+  error: string;
+  operationType: OperationType;
+  path: string | null;
+  authInfo: any;
+}
+function handleFirestoreError(error: unknown, operationType: OperationType, path: string | null) {
+  const errInfo: FirestoreErrorInfo = {
+    error: error instanceof Error ? error.message : String(error),
+    authInfo: {
+      userId: auth.currentUser?.uid,
+      isAnonymous: auth.currentUser?.isAnonymous,
+    },
+    operationType,
+    path
+  };
+  console.warn('Firestore Error: ', JSON.stringify(errInfo));
+  throw new Error(JSON.stringify(errInfo));
+}
+
+
+export interface LoginHistory {
+  id: string;
+  role: 'SECURITY' | 'ADMIN' | 'EMPLOYEE';
+  name: string;
+  timestamp: number;
+}
 
 export interface BugReport {
   id: string;
@@ -13,22 +53,28 @@ export interface BugReport {
 interface AppContextType {
   employees: Employee[];
   addEmployee: (name: string, department: string, qr_code: string) => void;
+  editEmployee: (id: string, name: string, department: string, qr_code: string) => void;
   deleteEmployee: (id: string) => void;
   logs: AttendanceLog[];
   todayLogs: AttendanceLog[];
   stats: DailyStats;
-  processScan: (qrCode: string) => { success: boolean; employee?: Employee; type?: 'IN' | 'OUT'; message: string };
+  processScan: (qrCode: string) => Promise<{ success: boolean; employee?: Employee; type?: 'IN' | 'OUT'; message: string }>;
   clearTodayLogs: () => void;
   getEmployeeStatus: (employeeId: string) => 'IN' | 'OUT' | 'NONE';
   getEmployeesByStatus: (status: 'IN' | 'OUT') => Employee[];
-  userRole: 'NONE' | 'SECURITY' | 'ADMIN';
-  login: (password: string) => boolean;
+  userRole: 'NONE' | 'SECURITY' | 'ADMIN' | 'EMPLOYEE';
+  loggedInEmployee: Employee | null;
+  login: (password: string, isEmployee?: boolean) => boolean;
   logout: () => void;
   maintenanceMode: boolean;
   toggleMaintenanceMode: () => void;
   bugReports: BugReport[];
   submitBugReport: (description: string, reporterName: string) => void;
   resolveBugReport: (id: string) => void;
+  loginHistory: LoginHistory[];
+  clearLoginHistory: () => void;
+  darkMode: boolean;
+  toggleDarkMode: () => void;
 }
 
 const AppContext = createContext<AppContextType | undefined>(undefined);
@@ -36,137 +82,303 @@ const AppContext = createContext<AppContextType | undefined>(undefined);
 export function AppProvider({ children }: { children: React.ReactNode }) {
   const [employees, setEmployees] = useState<Employee[]>([]);
   const [logs, setLogs] = useState<AttendanceLog[]>([]);
-  const [userRole, setUserRole] = useState<'NONE' | 'SECURITY' | 'ADMIN'>('NONE');
+  const [userRole, setUserRole] = useState<'NONE' | 'SECURITY' | 'ADMIN' | 'EMPLOYEE'>('NONE');
+  const [loggedInEmployee, setLoggedInEmployee] = useState<Employee | null>(null);
   const [maintenanceMode, setMaintenanceMode] = useState(false);
   const [bugReports, setBugReports] = useState<BugReport[]>([]);
+  const [loginHistory, setLoginHistory] = useState<LoginHistory[]>([]);
+  const [darkMode, setDarkMode] = useState(false);
 
-  // Load from local storage on mount
   useEffect(() => {
-    let finalEmployees = [...INITIAL_EMPLOYEES];
+    let unsubscribeAuth: any;
+    let unsubEmployees: any;
+    let unsubLogs: any;
+    let unsubBugReports: any;
+    let unsubLoginHistory: any;
 
-    // Load from v3
-    const savedV3 = localStorage.getItem('elnusa_employees_v3');
-    if (savedV3) {
-      try {
-        finalEmployees = JSON.parse(savedV3);
-      } catch (e) {
-        console.error("Failed to parse v3");
-      }
-    }
+    const setupFirebase = async () => {
+      unsubscribeAuth = onAuthStateChanged(auth, async (user) => {
+        if (!user) {
+          try {
+            await signInAnonymously(auth);
+          } catch(e: any) { 
+            // Fallback to local data if anonymous auth is not enabled
+            if (e && e.code === 'auth/admin-restricted-operation') {
+              console.warn("Offline/Local mode: Anonymous Auth not enabled.", e.message);
+            } else {
+              console.warn("Firebase auth error, falling back to local mode:", e); 
+            }
+            let finalEmployees = [...INITIAL_EMPLOYEES];
+            const savedV3 = localStorage.getItem('elnusa_employees_v3');
+            if (savedV3) {
+              try { finalEmployees = JSON.parse(savedV3); } catch (ignore) {}
+            }
+            setEmployees(finalEmployees);
+            
+            const savedLogs = localStorage.getItem('elnusa_logs');
+            if (savedLogs) {
+              try { setLogs(JSON.parse(savedLogs)); } catch(ignore){}
+            }
+          }
+        } else {
+          // Migration from local storage to Firebase
+          const migrateLocalDataToFirebase = async () => {
+            const migrated = localStorage.getItem('elnusa_firebase_migrated_v4');
+            if (migrated === 'true') return;
 
-    // Recover manually added employees from v2 and v1 that might have been lost
-    const recoverFromOldVersions = (storageKey: string) => {
-      const oldData = localStorage.getItem(storageKey);
-      if (oldData) {
-        try {
-          const parsed = JSON.parse(oldData);
-          if (Array.isArray(parsed)) {
-            parsed.forEach((oldEmp: Employee) => {
-              // Only add if QR code doesn't already exist in our current database
-              if (!finalEmployees.find(e => e.qr_code === oldEmp.qr_code)) {
-                // Generate a guaranteed unique ID to prevent React key collision
-                const uniqueId = `rec-${Math.random().toString(36).substring(2, 9)}-${Date.now()}`;
-                finalEmployees.push({ ...oldEmp, id: uniqueId });
+            // Gather employees
+            let finalEmployees = [...INITIAL_EMPLOYEES];
+
+            const savedV3 = localStorage.getItem('elnusa_employees_v3');
+            if (savedV3) {
+              try { finalEmployees = JSON.parse(savedV3); } catch (e) {}
+            }
+
+            const recoverFromOldVersions = (storageKey: string) => {
+              const oldData = localStorage.getItem(storageKey);
+              if (oldData) {
+                try {
+                  const parsed = JSON.parse(oldData);
+                  if (Array.isArray(parsed)) {
+                    parsed.forEach((oldEmp: Employee) => {
+                      if (!finalEmployees.find(e => e.qr_code === oldEmp.qr_code)) {
+                        const uniqueId = `rec-${Math.random().toString(36).substring(2, 9)}-${Date.now()}`;
+                        finalEmployees.push({ ...oldEmp, id: uniqueId });
+                      }
+                    });
+                  }
+                } catch(e) {}
+              }
+            };
+
+            recoverFromOldVersions('elnusa_employees_v2');
+            recoverFromOldVersions('elnusa_employees');
+
+            const deduped: Employee[] = [];
+            const seenQrCodes = new Set<string>();
+            const seenIds = new Set<string>();
+
+            finalEmployees.forEach(emp => {
+              if (!seenQrCodes.has(emp.qr_code) && !seenIds.has(emp.id)) {
+                seenQrCodes.add(emp.qr_code);
+                seenIds.add(emp.id);
+                deduped.push(emp);
+              } else if (!seenQrCodes.has(emp.qr_code)) {
+                seenQrCodes.add(emp.qr_code);
+                const newId = `rec-${Math.random().toString(36).substring(2, 9)}-${Date.now()}`;
+                seenIds.add(newId);
+                deduped.push({ ...emp, id: newId });
               }
             });
-          }
-        } catch(e) {}
-      }
+
+            // Write to firestore
+            for (const emp of deduped) {
+              try {
+                await setDoc(doc(db, 'employees', emp.id), {
+                  name: emp.name,
+                  department: emp.department,
+                  qr_code: emp.qr_code
+                });
+              } catch(e) {}
+            }
+
+            // Also migrate logs
+            const savedLogs = localStorage.getItem('elnusa_logs');
+            if (savedLogs) {
+              try {
+                const parsedLogs = JSON.parse(savedLogs);
+                for (const log of parsedLogs) {
+                  await setDoc(doc(db, 'attendance_logs', log.id || `log-${Date.now()}-${Math.random()}`), {
+                    employeeId: log.employeeId,
+                    timestamp: log.timestamp,
+                    type: log.type
+                  });
+                }
+              } catch(e) {}
+            }
+
+            localStorage.setItem('elnusa_firebase_migrated_v4', 'true');
+          };
+          
+          await migrateLocalDataToFirebase();
+
+          unsubEmployees = onSnapshot(collection(db, 'employees'), (snapshot) => {
+             const emps: Employee[] = [];
+             snapshot.forEach(doc => { emps.push({ id: doc.id, ...doc.data() } as Employee) });
+             setEmployees(emps);
+          }, (error) => {
+             console.warn("Failed to load employees from DB, falling back to local", error);
+             setEmployees(INITIAL_EMPLOYEES);
+             try { handleFirestoreError(error, OperationType.LIST, 'employees'); } catch(e) {}
+          });
+
+          unsubLogs = onSnapshot(collection(db, 'attendance_logs'), (snapshot) => {
+             const items: AttendanceLog[] = [];
+             snapshot.forEach(doc => items.push({ id: doc.id, ...doc.data() } as AttendanceLog));
+             setLogs(items);
+          }, (error) => {
+             console.warn("Failed to load attendance_logs from DB, falling back to local", error);
+             const savedLogs = localStorage.getItem('elnusa_logs');
+             if (savedLogs) {
+               try { setLogs(JSON.parse(savedLogs)); } catch(e){}
+             }
+             try { handleFirestoreError(error, OperationType.LIST, 'attendance_logs'); } catch(e) {}
+          });
+
+          unsubBugReports = onSnapshot(collection(db, 'bug_reports'), (snapshot) => {
+             const items: BugReport[] = [];
+             snapshot.forEach(doc => items.push({ id: doc.id, ...doc.data() } as BugReport));
+             setBugReports(items);
+          }, (error) => {
+             try { handleFirestoreError(error, OperationType.LIST, 'bug_reports'); } catch(e) {}
+          });
+
+          unsubLoginHistory = onSnapshot(collection(db, 'login_history'), (snapshot) => {
+             const items: LoginHistory[] = [];
+             snapshot.forEach(doc => items.push({ id: doc.id, ...doc.data() } as LoginHistory));
+             setLoginHistory(items);
+          }, (error) => {
+             try { handleFirestoreError(error, OperationType.LIST, 'login_history'); } catch(e) {}
+          });
+        }
+      });
     };
+    setupFirebase();
 
-    recoverFromOldVersions('elnusa_employees_v2');
-    recoverFromOldVersions('elnusa_employees');
-
-    // Deduplicate just in case duplicate IDs got into the array
-    const deduped: Employee[] = [];
-    const seenQrCodes = new Set<string>();
-    const seenIds = new Set<string>();
-
-    finalEmployees.forEach(emp => {
-      if (!seenQrCodes.has(emp.qr_code) && !seenIds.has(emp.id)) {
-        seenQrCodes.add(emp.qr_code);
-        seenIds.add(emp.id);
-        deduped.push(emp);
-      } else if (!seenQrCodes.has(emp.qr_code)) {
-        // If QR code is new but ID is duped, assign new ID
-        seenQrCodes.add(emp.qr_code);
-        const newId = `rec-${Math.random().toString(36).substring(2, 9)}-${Date.now()}`;
-        seenIds.add(newId);
-        deduped.push({ ...emp, id: newId });
-      }
-    });
-
-    setEmployees(deduped);
-    localStorage.setItem('elnusa_employees_v3', JSON.stringify(deduped));
-
-    const savedLogs = localStorage.getItem('elnusa_logs');
-    if (savedLogs) {
-      try {
-        setLogs(JSON.parse(savedLogs));
-      } catch (e) {
-        console.error("Failed to parse logs from local storage");
-      }
-    }
-    
+    // Still load preferences from local storage
     const savedRole = localStorage.getItem('elnusa_auth_role');
-    if (savedRole === 'ADMIN' || savedRole === 'SECURITY') {
+    if (savedRole === 'ADMIN' || savedRole === 'SECURITY' || savedRole === 'EMPLOYEE') {
       setUserRole(savedRole);
+      if (savedRole === 'EMPLOYEE') {
+        const savedEmp = localStorage.getItem('elnusa_auth_employee');
+        if (savedEmp) {
+          try { setLoggedInEmployee(JSON.parse(savedEmp)); } catch(e) {}
+        }
+      }
     }
-
     const savedMaintenance = localStorage.getItem('elnusa_maintenance');
     if (savedMaintenance === 'true') setMaintenanceMode(true);
-
-    const savedBugs = localStorage.getItem('elnusa_bugs');
-    if (savedBugs) {
-      try {
-        setBugReports(JSON.parse(savedBugs));
-      } catch (e) {}
+    const savedDarkMode = localStorage.getItem('elnusa_dark_mode');
+    if (savedDarkMode === 'true') {
+      setDarkMode(true);
+      document.documentElement.classList.add('night-mode');
     }
+
+    return () => {
+      if (unsubscribeAuth) unsubscribeAuth();
+      if (unsubEmployees) unsubEmployees();
+      if (unsubLogs) unsubLogs();
+      if (unsubBugReports) unsubBugReports();
+      if (unsubLoginHistory) unsubLoginHistory();
+    };
   }, []);
-
-  // Save to local storage whenever logs change
-  useEffect(() => {
-    localStorage.setItem('elnusa_logs', JSON.stringify(logs));
-  }, [logs]);
-
-  useEffect(() => {
-    localStorage.setItem('elnusa_bugs', JSON.stringify(bugReports));
-  }, [bugReports]);
 
   useEffect(() => {
     localStorage.setItem('elnusa_maintenance', maintenanceMode.toString());
   }, [maintenanceMode]);
-
+  
   useEffect(() => {
-    if (employees.length > 0) {
-      localStorage.setItem('elnusa_employees_v3', JSON.stringify(employees));
+    localStorage.setItem('elnusa_dark_mode', darkMode.toString());
+    if (darkMode) {
+      document.documentElement.classList.add('night-mode');
+    } else {
+      document.documentElement.classList.remove('night-mode');
     }
-  }, [employees]);
+  }, [darkMode]);
 
-  const addEmployee = (name: string, department: string, qr_code: string) => {
-    const newEmp: Employee = {
-      id: Math.random().toString(36).substring(2, 9),
-      name,
-      department,
-      qr_code
-    };
-    setEmployees(prev => [...prev, newEmp]);
+  const addEmployee = async (name: string, department: string, qr_code: string) => {
+    const id = Math.random().toString(36).substring(2, 9);
+    try {
+      await setDoc(doc(db, 'employees', id), { name, department, qr_code });
+    } catch(e) { 
+      try { handleFirestoreError(e, OperationType.CREATE, 'employees') } catch(ignore) {}
+      setEmployees(prev => {
+        const updated = [...prev, { id, name, department, qr_code }];
+        localStorage.setItem('elnusa_employees_v3', JSON.stringify(updated));
+        return updated;
+      });
+    }
   };
 
-  const deleteEmployee = (id: string) => {
+  const editEmployee = async (id: string, name: string, department: string, qr_code: string) => {
+    try {
+      await setDoc(doc(db, 'employees', id), { name, department, qr_code });
+    } catch(e) { 
+      try { handleFirestoreError(e, OperationType.UPDATE, 'employees/'+id) } catch(ignore) {}
+      setEmployees(prev => {
+        const updated = prev.map(emp => emp.id === id ? { ...emp, name, department, qr_code } : emp);
+        localStorage.setItem('elnusa_employees_v3', JSON.stringify(updated));
+        return updated;
+      });
+    }
+  };
+
+  const deleteEmployee = async (id: string) => {
     if (window.confirm('Hapus karyawan ini? Data log absensinya tetap ada, tapi namanya mungkin tidak tampil.')) {
-      setEmployees(prev => prev.filter(e => e.id !== id));
+      try {
+        await deleteDoc(doc(db, 'employees', id));
+      } catch(e) { 
+        try { handleFirestoreError(e, OperationType.DELETE, 'employees/'+id) } catch(ignore) {}
+        setEmployees(prev => {
+          const updated = prev.filter(emp => emp.id !== id);
+          localStorage.setItem('elnusa_employees_v3', JSON.stringify(updated));
+          return updated;
+        });
+      }
     }
   };
 
-  const login = (password: string) => {
+
+  const login = (password: string, isEmployee: boolean = false) => {
+    if (isEmployee) {
+      // For employee, password is the QR code or Name or ID
+      const searchStr = password.trim().toLowerCase();
+      const employee = employees.find(emp => 
+        emp.qr_code.toLowerCase() === searchStr || 
+        emp.id === searchStr ||
+        emp.name.toLowerCase() === searchStr
+      );
+      if (employee) {
+        setUserRole('EMPLOYEE');
+        setLoggedInEmployee(employee);
+        localStorage.setItem('elnusa_auth_role', 'EMPLOYEE');
+        localStorage.setItem('elnusa_auth_employee', JSON.stringify(employee));
+        
+        const id = Math.random().toString(36).substring(2, 9);
+        setDoc(doc(db, 'login_history', id), {
+          role: 'EMPLOYEE',
+          name: employee.name,
+          timestamp: Date.now()
+        }).catch(e => handleFirestoreError(e, OperationType.CREATE, 'login_history'));
+
+        return true;
+      }
+      return false;
+    }
+
     if (password === 'admin123') {
       setUserRole('ADMIN');
       localStorage.setItem('elnusa_auth_role', 'ADMIN');
+
+      const id = Math.random().toString(36).substring(2, 9);
+      setDoc(doc(db, 'login_history', id), {
+        role: 'ADMIN',
+        name: 'Administrator',
+        timestamp: Date.now()
+      }).catch(e => handleFirestoreError(e, OperationType.CREATE, 'login_history'));
+
       return true;
     } else if (password === 'security123') {
       setUserRole('SECURITY');
       localStorage.setItem('elnusa_auth_role', 'SECURITY');
+
+      const id = Math.random().toString(36).substring(2, 9);
+      setDoc(doc(db, 'login_history', id), {
+        role: 'SECURITY',
+        name: 'Security Guard',
+        timestamp: Date.now()
+      }).catch(e => handleFirestoreError(e, OperationType.CREATE, 'login_history'));
+
       return true;
     }
     return false;
@@ -174,7 +386,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
   const logout = () => {
     setUserRole('NONE');
+    setLoggedInEmployee(null);
     localStorage.removeItem('elnusa_auth_role');
+    localStorage.removeItem('elnusa_auth_employee');
   };
 
   // Helper to determine if a timestamp is from today
@@ -197,6 +411,20 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     if (employeeLogsToday.length === 0) return 'NONE';
     return employeeLogsToday[0].type;
   };
+
+  // Sync local storage across tabs for offline mode testing
+  useEffect(() => {
+    const handleStorageChange = (e: StorageEvent) => {
+      if (e.key === 'elnusa_logs' && e.newValue) {
+        try { setLogs(JSON.parse(e.newValue)); } catch(ignore) {}
+      }
+      if (e.key === 'elnusa_employees_v3' && e.newValue) {
+        try { setEmployees(JSON.parse(e.newValue)); } catch(ignore) {}
+      }
+    };
+    window.addEventListener('storage', handleStorageChange);
+    return () => window.removeEventListener('storage', handleStorageChange);
+  }, []);
 
   const stats = useMemo<DailyStats>(() => {
     let totalIn = 0;
@@ -226,7 +454,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     return employees.filter(emp => getEmployeeStatus(emp.id) === status);
   };
 
-  const processScan = (qrCode: string) => {
+  const processScan = async (qrCode: string) => {
     const searchStr = qrCode.trim().toLowerCase();
     const employee = employees.find(emp => 
       emp.qr_code.toLowerCase() === searchStr || 
@@ -255,7 +483,21 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       type: nextStatus,
     };
 
-    setLogs(prev => [...prev, newLog]);
+    try {
+      await setDoc(doc(db, 'attendance_logs', newLog.id), {
+        employeeId: newLog.employeeId,
+        timestamp: newLog.timestamp,
+        type: newLog.type
+      });
+    } catch(e) { 
+      console.warn("Scan fallback mode active:", e);
+      // Fallback if setDoc fails
+      setLogs(prev => {
+        const updated = [...prev, newLog];
+        localStorage.setItem('elnusa_logs', JSON.stringify(updated));
+        return updated;
+      });
+    }
 
     return {
       success: true,
@@ -267,8 +509,12 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
   const clearTodayLogs = () => {
     if (window.confirm('Apakah Anda yakin ingin menghapus semua data absensi hari ini?')) {
-      const nonTodayLogs = logs.filter(log => !isToday(log.timestamp));
-      setLogs(nonTodayLogs);
+      const todayLogsToDelete = todayLogs;
+      todayLogsToDelete.forEach(async (log) => {
+        try {
+          await deleteDoc(doc(db, 'attendance_logs', log.id));
+        } catch(e) { handleFirestoreError(e, OperationType.DELETE, 'attendance_logs/'+log.id); }
+      });
     }
   };
 
@@ -276,27 +522,52 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     setMaintenanceMode(prev => !prev);
   };
 
-  const submitBugReport = (description: string, reporterName: string) => {
-    const newReport: BugReport = {
-      id: Math.random().toString(36).substring(2, 9),
-      timestamp: Date.now(),
-      description,
-      reporterName,
-      status: 'OPEN'
-    };
-    setBugReports(prev => [newReport, ...prev]);
+  const submitBugReport = async (description: string, reporterName: string) => {
+    const id = Math.random().toString(36).substring(2, 9);
+    try {
+      await setDoc(doc(db, 'bug_reports', id), {
+        timestamp: Date.now(),
+        description,
+        reporterName,
+        status: 'OPEN'
+      });
+    } catch(e) { handleFirestoreError(e, OperationType.CREATE, 'bug_reports'); }
   };
 
-  const resolveBugReport = (id: string) => {
-    setBugReports(prev => prev.map(bug => 
-      bug.id === id ? { ...bug, status: 'RESOLVED' } : bug
-    ));
+  const resolveBugReport = async (id: string) => {
+    const bug = bugReports.find(b => b.id === id);
+    if (bug) {
+      try {
+        await setDoc(doc(db, 'bug_reports', id), {
+          timestamp: bug.timestamp,
+          description: bug.description,
+          reporterName: bug.reporterName,
+          status: 'RESOLVED'
+        });
+      } catch(e) { handleFirestoreError(e, OperationType.UPDATE, 'bug_reports/'+id); }
+    }
+  };
+
+  const clearLoginHistory = () => {
+    if (window.confirm('Apakah Anda yakin ingin menghapus semua riwayat login sistem?')) {
+      loginHistory.forEach(async (history) => {
+        try {
+          await deleteDoc(doc(db, 'login_history', history.id));
+        } catch(e) { handleFirestoreError(e, OperationType.DELETE, 'login_history/'+history.id); }
+      });
+    }
+  };
+
+  const toggleDarkMode = () => {
+    console.log("Toggling dark mode:", !darkMode);
+    setDarkMode(prev => !prev);
   };
 
   return (
     <AppContext.Provider value={{
       employees,
       addEmployee,
+      editEmployee,
       deleteEmployee,
       logs,
       todayLogs,
@@ -306,6 +577,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       getEmployeeStatus,
       getEmployeesByStatus,
       userRole,
+      loggedInEmployee,
       login,
       logout,
       maintenanceMode,
@@ -313,6 +585,10 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       bugReports,
       submitBugReport,
       resolveBugReport,
+      loginHistory,
+      clearLoginHistory,
+      darkMode,
+      toggleDarkMode,
     }}>
       {children}
     </AppContext.Provider>

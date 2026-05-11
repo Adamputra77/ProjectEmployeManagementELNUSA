@@ -1,6 +1,8 @@
 {
-  "name": "",
-  "description": "",
-  "requestFramePermissions": [],
+  "name": "Elnusa App",
+  "description": "Employee Presence Management Web App that scans QR codes.",
+  "requestFramePermissions": [
+    "camera"
+  ],
   "majorCapabilities": []
 }

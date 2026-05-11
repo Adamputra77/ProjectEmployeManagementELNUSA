@@ -1,0 +1,67 @@
+{
+  "entities": {
+    "Employee": {
+      "title": "Employee",
+      "description": "An employee capable of clocking in and out.",
+      "type": "object",
+      "properties": {
+        "name": { "type": "string" },
+        "department": { "type": "string" },
+        "qr_code": { "type": "string" }
+      },
+      "required": ["name", "department", "qr_code"]
+    },
+    "AttendanceLog": {
+      "title": "AttendanceLog",
+      "description": "A record of an employee scanning in or out.",
+      "type": "object",
+      "properties": {
+        "employeeId": { "type": "string" },
+        "timestamp": { "type": "number" },
+        "type": { "type": "string", "enum": ["IN", "OUT"] }
+      },
+      "required": ["employeeId", "timestamp", "type"]
+    },
+    "BugReport": {
+      "title": "BugReport",
+      "description": "A bug report submitted by a user.",
+      "type": "object",
+      "properties": {
+        "timestamp": { "type": "number" },
+        "description": { "type": "string" },
+        "reporterName": { "type": "string" },
+        "status": { "type": "string", "enum": ["OPEN", "RESOLVED"] }
+      },
+      "required": ["timestamp", "description", "reporterName", "status"]
+    },
+    "LoginHistory": {
+      "title": "LoginHistory",
+      "description": "Record of a user logging into the system.",
+      "type": "object",
+      "properties": {
+        "role": { "type": "string" },
+        "name": { "type": "string" },
+        "timestamp": { "type": "number" }
+      },
+      "required": ["role", "name", "timestamp"]
+    }
+  },
+  "firestore": {
+    "/employees/{employeeId}": {
+      "schema": { "$ref": "#/entities/Employee" },
+      "description": "Store employees data."
+    },
+    "/attendance_logs/{logId}": {
+      "schema": { "$ref": "#/entities/AttendanceLog" },
+      "description": "Store attendance logs."
+    },
+    "/bug_reports/{bugId}": {
+      "schema": { "$ref": "#/entities/BugReport" },
+      "description": "Store bug reports."
+    },
+    "/login_history/{historyId}": {
+      "schema": { "$ref": "#/entities/LoginHistory" },
+      "description": "Store login history."
+    }
+  }
+}

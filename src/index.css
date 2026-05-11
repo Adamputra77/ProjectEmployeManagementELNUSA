@@ -1,1 +1,15 @@
 @import "tailwindcss";
+
+html.night-mode {
+  filter: invert(0.92) hue-rotate(180deg);
+  background-color: #f8fafc; /* To ensure we have a background to invert */
+}
+
+/* Re-invert elements that should not be inverted */
+html.night-mode img,
+html.night-mode video,
+html.night-mode svg.logo-icon,
+html.night-mode #reader,
+html.night-mode .no-invert {
+  filter: invert(1) hue-rotate(180deg);
+}

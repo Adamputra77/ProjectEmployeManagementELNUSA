@@ -39,8 +39,20 @@ export default function ScanPage() {
         inputRef.current.focus();
       }
     };
+    
+    const handleGlobalKeyDown = (e: KeyboardEvent) => {
+      if (!isCameraActive && inputRef.current && document.activeElement !== inputRef.current) {
+        inputRef.current.focus();
+      }
+    };
+
     window.addEventListener('click', handleGlobalClick);
-    return () => window.removeEventListener('click', handleGlobalClick);
+    window.addEventListener('keydown', handleGlobalKeyDown);
+    
+    return () => {
+      window.removeEventListener('click', handleGlobalClick);
+      window.removeEventListener('keydown', handleGlobalKeyDown);
+    };
   }, [isCameraActive]);
 
   useEffect(() => {
@@ -49,28 +61,50 @@ export default function ScanPage() {
     }
   }, [isCameraActive]);
 
-  const handleManualSubmit = (e: React.FormEvent) => {
-    e.preventDefault();
+  const handleScan = async (qrCode: string) => {
+    // Only process if not currently showing a success result to prevent rapid double-scans
+    if (scanResult?.success) return;
+    
+    try {
+      const result = await processScan(qrCode);
+      setScanResult(result);
+      if (isCameraActive) {
+        // Small vibration hack for mobile feedback
+        if (navigator.vibrate) navigator.vibrate(200);
+      }
+
+      // Auto clear notification after 3 seconds
+      if (resultClearTimeout.current) clearTimeout(resultClearTimeout.current);
+      resultClearTimeout.current = setTimeout(() => {
+        setScanResult(null);
+      }, 3000);
+    } catch (e) {
+      console.warn("Scan error", e);
+    }
+  };
+
+  const handleManualSubmit = (e?: React.FormEvent) => {
+    if (e) e.preventDefault();
     if (!inputValue.trim()) return;
 
     handleScan(inputValue.trim());
     setInputValue('');
   };
 
-  const handleScan = (qrCode: string) => {
-    const result = processScan(qrCode);
-    setScanResult(result);
-    if (isCameraActive) {
-      // Small vibration hack for mobile feedback
-      if (navigator.vibrate) navigator.vibrate(200);
+  // Auto-submit after typing stops for 200ms (to support physical scanners that don't send Enter)
+  useEffect(() => {
+    if (!isCameraActive && inputValue.length > 0) {
+      const timeout = setTimeout(() => {
+        handleManualSubmit();
+      }, 200);
+      return () => clearTimeout(timeout);
     }
+  }, [inputValue, isCameraActive]);
 
-    // Auto clear notification after 5 seconds
-    if (resultClearTimeout.current) clearTimeout(resultClearTimeout.current);
-    resultClearTimeout.current = setTimeout(() => {
-      setScanResult(null);
-    }, 5000);
-  };
+  const handleScanRef = useRef(handleScan);
+  useEffect(() => {
+    handleScanRef.current = handleScan;
+  }, [handleScan]);
 
   // Camera Scanner Setup
   useEffect(() => {
@@ -84,7 +118,7 @@ export default function ScanPage() {
       );
       scanner.render(
         (decodedText) => {
-          handleScan(decodedText);
+          handleScanRef.current(decodedText);
           // Pause briefly to avoid rapid duplicate scans
           scanner?.pause(true);
           setTimeout(() => scanner?.resume(), 2000);
@@ -298,7 +332,7 @@ export default function ScanPage() {
           </table>
         </div>
         <div className="p-4 bg-slate-50 border-t border-slate-100 text-center shrink-0">
-          <p className="text-[10px] font-bold text-slate-400 uppercase tracking-widest italic">Elnusa Internal Security System v2.4</p>
+          <p className="text-[10px] font-bold text-slate-400 uppercase tracking-widest italic">Warehouse ELNUSA BSD Internal Security System v2.4</p>
         </div>
       </div>
 
